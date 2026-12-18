@@ -148,10 +148,13 @@ jobs:
           [ ${#cores[@]} -gt 0 ] || { echo "No core dump."; exit 0; }
           command -v gdb >/dev/null || { sudo apt-get install -y --no-install-recommends gdb >/dev/null; }
           for core in "${cores[@]}"; do
-            exe="$(sudo file "$core" | sed -n "s/.*execfn: '\([^']*\)'.*/\1/p")"
+            # The first file the core maps is the program.
+            exe="$(sudo readelf -Wn "$core" | awk '/NT_FILE/ { files = 1 } files && $1 ~ /^\// { print $1; exit }')"
+            [ -f "$exe" ] || exe="$(ls -t target/debug/build/nimbra/*/out/nimbra-* target/debug/deps/nimbra-* 2>/dev/null | head -1)"
             echo "::group::$core ($exe)"
             sudo gdb -batch -q -ex "set pagination off" -ex "echo The crashed thread:\\n" -ex "bt 40" \
-              -ex "thread apply all bt 25" "$exe" "$core" 2>&1 | grep -v '^\[New LWP' || true
+              -ex "thread apply all bt 25" "$exe" "$core" 2>&1 \
+              | grep -v -e '^\[New LWP' -e "^warning: Can't open file" || true
             echo "::endgroup::"
           done
       - name: Build
