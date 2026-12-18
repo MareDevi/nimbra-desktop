@@ -137,6 +137,10 @@ jobs:
           echo '/tmp/cores/core.%p' | sudo tee /proc/sys/kernel/core_pattern >/dev/null
           ulimit -c unlimited
           cargo test
+          # Temporary, to catch a rare crash at exit: the app's tests nine more times.
+          if [ "$(uname -m)" = aarch64 ]; then
+            for i in $(seq 9); do echo "::group::Again ($i)"; cargo test --bin nimbra -q || exit 1; echo "::endgroup::"; done
+          fi
         env:
           LD_LIBRARY_PATH: ${{ env.NIMBRA_WPE_DIR }}/lib
       # Every thread's stack at the crash, with line numbers (line-tables-only, above).
