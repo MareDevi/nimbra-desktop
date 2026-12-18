@@ -129,11 +129,31 @@ jobs:
         run: cargo clippy --all-targets
         env:
           LD_LIBRARY_PATH: ${{ env.NIMBRA_WPE_DIR }}/lib
-      # The tests need no display.
+      # The tests need no display. A test binary that crashes leaves a core dump in /tmp/cores,
+      # which the next step reads.
       - name: Test
-        run: cargo test
+        run: |
+          sudo mkdir -p /tmp/cores && sudo chmod 1777 /tmp/cores
+          echo '/tmp/cores/core.%p' | sudo tee /proc/sys/kernel/core_pattern >/dev/null
+          ulimit -c unlimited
+          cargo test
         env:
           LD_LIBRARY_PATH: ${{ env.NIMBRA_WPE_DIR }}/lib
+      # Every thread's stack at the crash, with line numbers (line-tables-only, above).
+      - name: Backtrace of a crashed test
+        if: failure()
+        run: |
+          shopt -s nullglob
+          cores=(/tmp/cores/core.*)
+          [ ${#cores[@]} -gt 0 ] || { echo "No core dump."; exit 0; }
+          command -v gdb >/dev/null || { sudo apt-get install -y --no-install-recommends gdb >/dev/null; }
+          for core in "${cores[@]}"; do
+            exe="$(sudo file "$core" | sed -n "s/.*execfn: '\([^']*\)'.*/\1/p")"
+            echo "::group::$core ($exe)"
+            sudo gdb -batch -q -ex "set pagination off" -ex "echo The crashed thread:\\n" -ex "bt 40" \
+              -ex "thread apply all bt 25" "$exe" "$core" 2>&1 | grep -v '^\[New LWP' || true
+            echo "::endgroup::"
+          done
       - name: Build
         if: github.event_name != 'pull_request'
         run: cargo build --release
