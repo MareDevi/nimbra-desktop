@@ -58,9 +58,10 @@ jobs:
     name: Build and test on Linux (${{ matrix.arch }})
     strategy:
       fail-fast: false
-      # A pull request: x86_64 only.
+      # A pull request: x86_64 only, on GitHub's own runner (free for a public repository);
+      # main and releases on Blacksmith.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"runner":"blacksmith-4vcpu-ubuntu-2404","arch":"x86_64"}]' || '[{"runner":"blacksmith-4vcpu-ubuntu-2404","arch":"x86_64"},{"runner":"blacksmith-4vcpu-ubuntu-2404-arm","arch":"aarch64"}]') }}
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"runner":"ubuntu-24.04","arch":"x86_64"}]' || '[{"runner":"blacksmith-4vcpu-ubuntu-2404","arch":"x86_64"},{"runner":"blacksmith-4vcpu-ubuntu-2404-arm","arch":"aarch64"}]') }}
     runs-on: ${{ matrix.runner }}
     env:
       # Line numbers for backtraces, without the rest of the debug info: a smaller cache and
@@ -114,13 +115,13 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      # Saved from main only: a pull request's copy served that pull request alone, and
-      # crowded main's out of the cache.
+      # Main saves to Blacksmith's cache and pull requests, on GitHub's runners, to GitHub's:
+      # each reads only its own, so a pull request keeps one for its next push.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: desktop
           key: ${{ matrix.arch }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
       - name: Format
         run: cargo fmt --check
       # WPE WebKit's libraries for the linker and the tests only: on the whole job's path,
@@ -129,11 +130,35 @@ jobs:
         run: cargo clippy --all-targets
         env:
           LD_LIBRARY_PATH: ${{ env.NIMBRA_WPE_DIR }}/lib
-      # The tests need no display.
+      # The tests need no display. A test binary that crashes leaves a core dump in /tmp/cores,
+      # which the next step reads. Main only: a pull request is formatted and linted, quickly.
       - name: Test
-        run: cargo test
+        if: github.event_name != 'pull_request'
+        run: |
+          sudo mkdir -p /tmp/cores && sudo chmod 1777 /tmp/cores
+          echo '/tmp/cores/core.%p' | sudo tee /proc/sys/kernel/core_pattern >/dev/null
+          ulimit -c unlimited
+          cargo test
         env:
           LD_LIBRARY_PATH: ${{ env.NIMBRA_WPE_DIR }}/lib
+      # Every thread's stack at the crash, with line numbers (line-tables-only, above).
+      - name: Backtrace of a crashed test
+        if: failure()
+        run: |
+          shopt -s nullglob
+          cores=(/tmp/cores/core.*)
+          [ ${#cores[@]} -gt 0 ] || { echo "No core dump."; exit 0; }
+          command -v gdb >/dev/null || { sudo apt-get install -y --no-install-recommends gdb >/dev/null; }
+          for core in "${cores[@]}"; do
+            # The first file the core maps is the program.
+            exe="$(sudo readelf -Wn "$core" | awk '/NT_FILE/ { files = 1 } files && $1 ~ /^\// { print $1; exit }')"
+            [ -f "$exe" ] || exe="$(ls -t target/debug/build/nimbra/*/out/nimbra-* target/debug/deps/nimbra-* 2>/dev/null | head -1)"
+            echo "::group::$core ($exe)"
+            sudo gdb -batch -q -ex "set pagination off" -ex "echo The crashed thread:\\n" -ex "bt 40" \
+              -ex "thread apply all bt 25" "$exe" "$core" 2>&1 \
+              | grep -v -e '^\[New LWP' -e "^warning: Can't open file" || true
+            echo "::endgroup::"
+          done
       - name: Build
         if: github.event_name != 'pull_request'
         run: cargo build --release
